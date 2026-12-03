@@ -27,6 +27,7 @@ import time
 from urllib.parse import urlparse, urlencode
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.conf import settings
+from .wiring import pembaca_buku, pembaca_jurnal, peminjam_buku
 
 MASA_PINJAM_HARI = 14   #masa pinjam buku
 MASA_PERPANJANG_HARI = 7   # tambahan hari tiap perpanjangan buku
@@ -325,6 +326,7 @@ def register_view(request):
         if not galat:
             try:
                 validate_email(email)
+
             except ValidationError:
                 galat = "Format email tidak valid!"
 
@@ -598,18 +600,10 @@ def buku_detail(request, olid):
 @login_required(login_url="login")
 def baca_buku(request, olid):
     buku = get_object_or_404(BukuDigital, id_item=olid)
-
-    peminjaman, baru_dibuat = Peminjaman.objects.get_or_create(
-        user=request.user,
-        buku_digital=buku,
-        status="Dibaca",
-        defaults={
-            "tanggal_kembali": timezone.now() + timedelta(days=MASA_PINJAM_HARI),
-        },
-    )
-
-    peminjaman.tanggal_pinjam = timezone.now()
-    peminjaman.save(update_fields=["tanggal_pinjam"])
+    peminjaman = pembaca_buku.peminjaman_aktif(request.user, buku)
+    if not peminjaman:
+        messages.error(request, "Pinjam buku ini terlebih dahulu untuk membacanya.")
+        return redirect("buku_detail", olid=olid)
 
     context = {
         "buku": buku,
@@ -645,11 +639,11 @@ def pinjam_buku(request, olid):
         raise Http404
     user = request.user
 
-    if Peminjaman.objects.filter(user=user, buku_digital_id=olid, status="Dibaca").exists():
+    if peminjam_buku.sudah_dipinjam(user, olid):
         messages.info(request, "Buku ini sudah ada di daftar pinjamanmu.")
         return redirect("buku_detail", olid=olid)
 
-    if Peminjaman.objects.filter(user=user, status="Dibaca").count() >= user.max_loans:
+    if peminjam_buku.batas_penuh(user):
         messages.error(request, f"Batas pinjam {user.max_loans} buku tercapai. Kembalikan satu buku dulu.")
         return redirect("buku_detail", olid=olid)
 
@@ -658,7 +652,7 @@ def pinjam_buku(request, olid):
         messages.error(request, "Data buku belum selesai dimuat. Tunggu sebentar, lalu coba lagi.")
         return redirect("buku_detail", olid=olid)
 
-    Peminjaman.objects.create(user=user, buku_digital=buku)
+    peminjam_buku.catat(user, buku)
     _notifikasi(user, "peminjaman", "Peminjaman tercatat", f'Peminjaman "{buku.judul}" berhasil dikonfirmasi.', "peminjaman")
     messages.success(request, f'"{buku.judul}" berhasil dipinjam selama {MASA_PINJAM_HARI} hari.')
     return redirect("peminjaman")
@@ -742,51 +736,15 @@ def ejournal_view(request):
 @login_required(login_url="login")
 @ensure_csrf_cookie
 def baca_jurnal(request, jurnal_id):
-    if jurnal_id.startswith("JSON-"):
-        try:
-            index = int(jurnal_id[5:])
-            with (settings.BASE_DIR / "jurnal_teknik.json").open(encoding="utf-8") as file:
-                semua_jurnal = json.load(file)
-            if index < 0:
-                raise IndexError
-            jurnal = semua_jurnal[index]
-        except (ValueError, IndexError, OSError, json.JSONDecodeError):
-            raise Http404("Jurnal tidak ditemukan")
-        judul = jurnal.get("judul", "Tanpa judul")
-        penulis = jurnal.get("penulis", "Penulis tidak diketahui")
-        reader_url = jurnal.get("pdf_url") or ""
-        sumber_url = jurnal.get("doi_url") or jurnal.get("sumber_url") or ""
-    else:
-        jurnal = get_object_or_404(Jurnal, pk=jurnal_id)
-        judul = jurnal.judul
-        penulis = jurnal.penulis
-        reader_url = jurnal.link_akses or ""
-        sumber_url = ""
-        try:
-            with (settings.BASE_DIR / "jurnal_teknik.json").open(encoding="utf-8") as file:
-                semua_jurnal = json.load(file)
-            sumber_url = next(
-                (
-                    item.get("doi_url") or item.get("sumber_url", "")
-                    for item in semua_jurnal
-                    if item.get("judul", "").casefold() == judul.casefold()
-                ),
-                "",
-            )
-        except (OSError, json.JSONDecodeError):
-            pass
-        if not sumber_url and not urlparse(jurnal.link_akses or "").path.lower().endswith(".pdf"):
-            sumber_url = jurnal.link_akses
-
-    is_pdf = urlparse(reader_url).path.lower().endswith(".pdf")
+    data = pembaca_jurnal.ambil_data(jurnal_id)
     return render(request, "perpustakaan/baca_jurnal.html", {
         "user": request.user,
         "jurnal_id": jurnal_id,
-        "judul": judul,
-        "penulis": penulis,
-        "reader_url": reader_url,
-        "sumber_url": sumber_url,
-        "is_pdf": is_pdf,
+        "judul": data.judul,
+        "penulis": data.penulis,
+        "reader_url": data.reader_url,
+        "sumber_url": data.sumber_url,
+        "is_pdf": data.is_pdf,
     })
 
 
@@ -1038,7 +996,9 @@ def profil_view(request):
 
     # --- Achievement yang ditampilkan: HANYA hasil sematan user ---
     pinned_names = [name.strip() for name in user.pinned_achievements.split(",") if name.strip()]
-    achievements_dict = {a["nama"]: a for a in semua_achievement}
+    achievements_dict = {
+        a["nama"]: a for a in semua_achievement
+    }
 
     display_achievements = []
     for name in pinned_names:

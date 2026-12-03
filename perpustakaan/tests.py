@@ -1,10 +1,11 @@
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from .models import Bookmark, BukuDigital, CustomUser, Peminjaman
+from .models import Bookmark, BukuDigital, CustomUser, Jurnal, Peminjaman
 
 # [PEWARISAN] Class tes mewarisi django.test.TestCase, yang menyediakan
 # client dan database tes. setUp() ditimpa (overriding) untuk menyiapkan
@@ -45,6 +46,154 @@ class LocalCatalogLoanFlowTests(TestCase):
         history = self.client.get(reverse('riwayat'))
         self.assertContains(history, 'Buku Tes Lokal')
         self.assertContains(history, 'Dikembalikan')
+
+    def test_borrowing_service_enforces_the_active_loan_limit(self):
+        self.user.max_loans = 1
+        self.user.save(update_fields=["max_loans"])
+        Peminjaman.objects.create(user=self.user, buku_digital=self.book)
+        other_book = BukuDigital.objects.create(
+            id_item="OL1234568W",
+            judul="Buku Kedua",
+            penulis="Penulis Tes",
+        )
+
+        response = self.client.post(
+            reverse("pinjam_buku", args=[other_book.id_item]),
+        )
+
+        self.assertRedirects(
+            response,
+            reverse("buku_detail", args=[other_book.id_item]),
+        )
+        self.assertEqual(
+            Peminjaman.objects.filter(user=self.user, status="Dibaca").count(),
+            1,
+        )
+
+    def test_borrowing_service_records_a_valid_loan(self):
+        response = self.client.post(
+            reverse("pinjam_buku", args=[self.book.id_item]),
+        )
+
+        self.assertRedirects(response, reverse("peminjaman"))
+        self.assertTrue(
+            Peminjaman.objects.filter(
+                user=self.user,
+                buku_digital=self.book,
+                status="Dibaca",
+            ).exists()
+        )
+
+    def test_borrowing_service_does_not_duplicate_an_active_loan(self):
+        Peminjaman.objects.create(user=self.user, buku_digital=self.book)
+
+        response = self.client.post(
+            reverse("pinjam_buku", args=[self.book.id_item]),
+        )
+
+        self.assertRedirects(
+            response,
+            reverse("buku_detail", args=[self.book.id_item]),
+        )
+        self.assertEqual(
+            Peminjaman.objects.filter(
+                user=self.user,
+                buku_digital=self.book,
+                status="Dibaca",
+            ).count(),
+            1,
+        )
+
+    def test_journal_reader_service_keeps_database_journals_readable(self):
+        jurnal = Jurnal.objects.create(
+            id_item="JRN0001",
+            judul="Jurnal Tes",
+            penulis="Penulis Tes",
+            link_akses="https://journal.example/article.pdf",
+        )
+
+        response = self.client.get(
+            reverse("baca_jurnal", args=[jurnal.id_item]),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["judul"], "Jurnal Tes")
+        self.assertEqual(
+            response.context["reader_url"],
+            "https://journal.example/article.pdf",
+        )
+        self.assertTrue(response.context["is_pdf"])
+
+    def test_book_reader_view_accepts_a_minimal_replacement(self):
+        loan = Peminjaman.objects.create(user=self.user, buku_digital=self.book)
+
+        class FakeBookReader:
+            def peminjaman_aktif(self, user, buku):
+                return loan
+
+        with patch("perpustakaan.views.pembaca_buku", FakeBookReader()):
+            response = self.client.get(
+                reverse("baca_buku", args=[self.book.id_item]),
+            )
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_unborrowed_book_cannot_be_opened_or_auto_borrowed(self):
+        response = self.client.get(
+            reverse("baca_buku", args=[self.book.id_item]),
+            follow=True,
+        )
+
+        self.assertRedirects(
+            response,
+            reverse("buku_detail", args=[self.book.id_item]),
+        )
+        self.assertContains(response, "Pinjam buku ini terlebih dahulu")
+        self.assertFalse(
+            Peminjaman.objects.filter(user=self.user, buku_digital=self.book).exists()
+        )
+
+    def test_reader_cannot_bypass_the_active_loan_limit(self):
+        self.user.max_loans = 1
+        self.user.save(update_fields=["max_loans"])
+        Peminjaman.objects.create(user=self.user, buku_digital=self.book)
+        other_book = BukuDigital.objects.create(
+            id_item="OL1234568W",
+            judul="Buku Kedua",
+            penulis="Penulis Tes",
+        )
+
+        response = self.client.get(
+            reverse("baca_buku", args=[other_book.id_item]),
+            follow=True,
+        )
+
+        self.assertRedirects(
+            response,
+            reverse("buku_detail", args=[other_book.id_item]),
+        )
+        self.assertEqual(
+            Peminjaman.objects.filter(user=self.user, status="Dibaca").count(),
+            1,
+        )
+
+    def test_active_loan_can_be_read_without_resetting_loan_dates(self):
+        loan = Peminjaman.objects.create(user=self.user, buku_digital=self.book)
+        tanggal_pinjam = timezone.now() - timedelta(days=3)
+        tanggal_kembali = timezone.now() + timedelta(days=11)
+        Peminjaman.objects.filter(pk=loan.pk).update(
+            tanggal_pinjam=tanggal_pinjam,
+            tanggal_kembali=tanggal_kembali,
+        )
+
+        response = self.client.get(
+            reverse("baca_buku", args=[self.book.id_item]),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        loan.refresh_from_db()
+        self.assertEqual(loan.tanggal_pinjam, tanggal_pinjam)
+        self.assertEqual(loan.tanggal_kembali, tanggal_kembali)
 
     def test_catalog_lists_the_ten_prodi_without_machine_category(self):
         catalog = self.client.get(reverse("katalog"))
